@@ -1,6 +1,6 @@
 [package]
 name = "yanyana"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["Cebrail Uğur"]
 description = "Use two Windows PCs like one desktop: shared keyboard, mouse, clipboard, files and live windows"
