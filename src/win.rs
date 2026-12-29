@@ -10,7 +10,7 @@ use crate::look::make_icon;
 use crate::video::{bounds, restore_leftover, Ctl, Video, WM_CTL};
 use crate::viewer;
 use crate::{audio, clip, log, panel, Config};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::net::TcpListener;
 use std::ptr::{null, null_mut};
@@ -73,6 +73,10 @@ struct App {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Öbür PC kullanılırken imlecin park yeri.
+    static PARKED: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// Uygulama başka bir işin ortasındayken gelen hareket; ilk fırsatta gönderilir.
+    static LATE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -257,12 +261,17 @@ impl App {
                         self.show_cursor(false);
                     }
                 }
+                Action::Hold { x, y } => unsafe {
+                    SetCursorPos(x, y);
+                },
                 Action::Park { x, y } => unsafe {
+                    PARKED.set(Some((x, y)));
                     SetWindowPos(self.hwnd, HWND_TOPMOST, x - 8, y - 8, 16, 16, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     SetCursorPos(x, y);
                     self.show_cursor(false);
                 },
                 Action::Unpark => unsafe {
+                    PARKED.set(None);
                     ShowWindow(self.hwnd, SW_HIDE);
                     self.show_cursor(true);
                 },
@@ -354,6 +363,7 @@ impl App {
                 Ctl::At { x, y } if free => {
                     if let Mode::Remote { .. } = self.engine.mode {
                         self.engine.parked_at(x, y);
+                        PARKED.set(Some((x, y)));
                         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                     }
                     self.show_cursor(false);
@@ -438,9 +448,22 @@ impl App {
         }
     }
 
+    /// Araya sıkışan hareketleri gönderir.
+    fn send_late(&mut self) {
+        let (dx, dy) = LATE.take();
+        if (dx, dy) != (0, 0) && matches!(self.engine.mode, Mode::Remote { .. }) {
+            self.net.send(Msg::Move { dx, dy });
+        }
+    }
+
     fn tick(&mut self) {
+        self.send_late();
         self.engine.screen = screen();
+        let was = self.engine.mode;
         let acts = self.engine.tick(cursor());
+        if was != self.engine.mode {
+            log(t("fare bu PC'ye bırakıldı: imleç başka bir program tarafından oynatıldı", "mouse returned to this PC: another program moved the cursor"));
+        }
         self.apply(acts);
         // Windows yavaş kalan dinleyiciyi haber vermeden kaldırabilir; düzenli yenile.
         if self.engine.mode == Mode::Local && self.hooked_at.elapsed() > REHOOK_EVERY {
@@ -507,6 +530,7 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
             let hi = (i.mouseData >> 16) as u16;
             let x = if hi == 2 { 4 } else { 3 };
             let swallow = with_app(|a| {
+                a.send_late();
                 let s = a.engine.screen;
                 let (swallow, acts) = match w as u32 {
                     WM_MOUSEMOVE => a.engine.mouse_move(i.pt.x, i.pt.y, || crossing_blocked(s)),
@@ -530,6 +554,15 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                 swallow
             });
             if swallow == Some(true) {
+                return 1;
+            }
+            // Uygulama meşgul: hareketi kaçırma, imleci de park yerinden kaydırma.
+            if let (None, Some(p), WM_MOUSEMOVE) = (swallow, PARKED.get(), w as u32) {
+                let (dx, dy) = (i.pt.x - p.0, i.pt.y - p.1);
+                if dx.abs() + dy.abs() < 300 {
+                    let l = LATE.get();
+                    LATE.set((l.0 + dx, l.1 + dy));
+                }
                 return 1;
             }
         }

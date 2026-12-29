@@ -186,6 +186,12 @@ pub fn is_dropped(nonce: u64) -> bool {
     p > 0 && (nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 1000 < p as u64
 }
 
+/// Bilgisayar yoğunken fare paketleri sıra beklemesin.
+fn hurry() {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
 /// Bir hızlı pakette taşınan en çok onaylanmamış mesaj.
 const MAX_REPEAT: usize = 40;
 
@@ -200,6 +206,7 @@ struct Writer {
 
 impl Writer {
     fn run(mut self, rx: Receiver<Msg>) {
+        hurry();
         let _ = self.pump(rx);
         self.link.alive.store(false, Ordering::Relaxed);
         let _ = self.s.shutdown(Shutdown::Both);
@@ -492,6 +499,7 @@ impl Net {
     }
 
     fn udp_reader(&self, udp: UdpSocket, t: Arc<StatelessTransportState>, link: Arc<Link>, tx: Sender<Msg>) {
+        hurry();
         let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
         let (mut buf, mut plain) = ([0u8; 2048], [0u8; 2048]);
         let mut last = UDP_NONCE - 1;

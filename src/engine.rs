@@ -36,6 +36,8 @@ pub enum Action {
     Park { x: i32, y: i32 },
     Unpark,
     MoveCursor { x: i32, y: i32 },
+    /// Park yerinden kayan imleci sessizce yerine koy.
+    Hold { x: i32, y: i32 },
     /// Button, Wheel veya Key.
     Inject(Msg),
     /// Fareyle taşınan pencereyi öbür PC'ye geçir.
@@ -62,6 +64,10 @@ pub struct Engine {
     pub push: i32,
     /// İmlecin bir önceki park yeri; yoldaki hareketler ona göre hesaplanmış olabilir.
     before: Option<(i32, i32)>,
+    /// Geri dönüldü: eski park yeri, imlecin konduğu yer ve üstünden geçen kontrol sayısı.
+    landed: Option<((i32, i32), (i32, i32), u8)>,
+    /// İmleç kaç kontroldür park yerinde değil.
+    astray: u8,
 }
 
 /// Pencere bu kadar bastırılınca geçer. Kenara yaslama (yarım ekran) bozulmasın diye.
@@ -87,6 +93,8 @@ impl Engine {
             dragging: Box::new(|| false),
             push: 0,
             before: None,
+            landed: None,
+            astray: 0,
         }
     }
 
@@ -193,6 +201,17 @@ impl Engine {
             let out = if dx != 0 || dy != 0 { vec![Action::Send(Msg::Move { dx, dy })] } else { vec![] };
             return (true, out);
         }
+        // Dönüşten önce, park yerine göre hesaplanmış hareket imleci ortaya atmasın.
+        if let Some((from, to, _)) = self.landed.take() {
+            let far = |p: (i32, i32)| (x - p.0).abs() + (y - p.1).abs();
+            if far(from) < far(to) {
+                let s = self.screen;
+                let x = (to.0 + x - from.0).clamp(s.l, s.r - 1);
+                let y = (to.1 + y - from.1).clamp(s.t, s.b - 1);
+                self.landed = Some((from, (x, y), 0));
+                return (true, vec![Action::MoveCursor { x, y }]);
+            }
+        }
         let carry = self.local_btns == 1 && self.pressed(x);
         if !self.connected || (self.local_btns != 0 && !carry) || !self.beyond(x) || blocked() {
             return (false, vec![]);
@@ -204,7 +223,10 @@ impl Engine {
         self.release_held(&mut out);
         let (px, py) = ((self.screen.l + self.screen.r) / 2, (self.screen.t + self.screen.b) / 2);
         self.mode = Mode::Remote { px, py };
-        self.before = None;
+        // Yoldaki hareketler hâlâ kenara göre hesaplanmış olabilir.
+        let s = self.screen;
+        self.before = Some((x.clamp(s.l, s.r - 1), y.clamp(s.t, s.b - 1)));
+        self.astray = 0;
         out.push(Action::Send(Msg::Enter { y: self.y_frac(y) }));
         out.push(Action::Park { x: px, y: py });
         (true, out)
@@ -289,10 +311,17 @@ impl Engine {
     pub fn tick(&mut self, cursor: Option<(i32, i32)>) -> Vec<Action> {
         if let Mode::Remote { px, py } = self.mode {
             let parked = cursor.is_some_and(|(x, y)| (x - px).abs() <= 3 && (y - py).abs() <= 3);
-            if !parked {
+            if parked {
+                self.astray = 0;
+            } else if cursor.is_some() && self.astray < 3 {
+                // Bilgisayar yoğunken tek bir hareket kaçabilir; hemen vazgeçme.
+                self.astray += 1;
+                return vec![Action::Hold { x: px, y: py }];
+            } else {
                 return self.force_local();
             }
         }
+        self.landed = self.landed.and_then(|(a, b, n)| (n < 2).then_some((a, b, n + 1)));
         vec![]
     }
 
@@ -305,14 +334,17 @@ impl Engine {
                     self.stop_remote(&mut out);
                 }
                 self.release_held(&mut out);
+                self.landed = None;
                 self.mode = Mode::Controlled;
                 let (x, y) = self.edge_point(y);
                 out.push(Action::MoveCursor { x, y });
             }
-            (Msg::Leave { y }, Mode::Remote { .. }) => {
-                self.stop_remote(&mut out);
+            (Msg::Leave { y }, Mode::Remote { px, py }) => {
+                // Önce yerine koy, sonra göster: ortada bir an bile görünmesin.
                 let (x, y) = self.edge_point(y);
                 out.push(Action::MoveCursor { x, y });
+                self.stop_remote(&mut out);
+                self.landed = Some(((px, py), (x, y), 0));
             }
             (Msg::Release, Mode::Controlled) => {
                 self.mode = Mode::Local;
@@ -462,7 +494,7 @@ mod tests {
         assert_eq!(back, vec![Action::Send(Msg::Leave { y: 0 })]);
         assert_eq!(b.mode, Mode::Local);
         let acts = a.on_msg(Msg::Leave { y: 0 }, None);
-        assert_eq!(acts, vec![Action::Unpark, Action::MoveCursor { x: 1918, y: 0 }]);
+        assert_eq!(acts, vec![Action::MoveCursor { x: 1918, y: 0 }, Action::Unpark]);
         assert_eq!(a.mode, Mode::Local);
     }
 
@@ -512,8 +544,40 @@ mod tests {
 
         cross(&mut e, -1);
         assert!(e.tick(Some((960, 540))).is_empty());
+        assert_eq!(e.tick(Some((980, 540))), vec![Action::Hold { x: 960, y: 540 }], "tek kayma bırakmaz");
+        assert!(e.tick(Some((960, 540))).is_empty());
+        for _ in 0..3 {
+            e.tick(Some((980, 540)));
+        }
+        assert!(matches!(e.mode, Mode::Remote { .. }));
+        e.tick(Some((980, 540)));
+        assert_eq!(e.mode, Mode::Local, "sürekli kayıyorsa bırakır");
+
+        cross(&mut e, -1);
         assert!(!e.tick(None).is_empty());
         assert_eq!(e.mode, Mode::Local);
+    }
+
+    #[test]
+    fn motion_on_the_way_does_not_jump_when_leaving() {
+        let mut e = main_pc();
+        cross(&mut e, -1);
+        // İmleç park edilmeden önce hesaplanmış hareket: kenara göredir, ortaya göre değil.
+        let (swallow, acts) = e.mouse_move(-6, 543, || false);
+        assert!(swallow);
+        assert_eq!(acts, vec![Action::Send(Msg::Move { dx: -6, dy: 3 })]);
+    }
+
+    #[test]
+    fn motion_on_the_way_does_not_jump_when_coming_back() {
+        let mut e = main_pc();
+        cross(&mut e, -1);
+        e.on_msg(Msg::Leave { y: 0 }, None);
+        // Ortadaki park yerine göre hesaplanmış hareket imleci ortaya götürmemeli.
+        let (swallow, acts) = e.mouse_move(965, 544, || false);
+        assert!(swallow);
+        assert_eq!(acts, vec![Action::MoveCursor { x: 6, y: 4 }]);
+        assert!(!e.mouse_move(9, 6, || false).0, "yeni hareket olağan");
     }
 
     #[test]
